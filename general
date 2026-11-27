@@ -8,7 +8,7 @@ AnonBit — анонимные посты и приватные диалоги 1
 База:        anon.bd (SQLite). Сообщения чатов/медиа из диалогов НЕ сохраняются.
              В базе: пользователи, премиум, нарушения, посты (12 ч / 16 ч премиум), жалобы, запросы.
 """
-import asyncio, html, logging, math, os, random, re, secrets, sqlite3, string, time
+import asyncio, html, json, logging, math, os, random, re, secrets, sqlite3, string, time
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, F, Router, BaseMiddleware
@@ -18,14 +18,14 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.filters import Command, CommandObject, CommandStart, Filter, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove, Message, CallbackQuery, LabeledPrice,
+from aiogram.fsm.storage.base import BaseStorage, StorageKey
+from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, Message, CallbackQuery, LabeledPrice,
                            PreCheckoutQuery, BufferedInputFile, ChatMemberUpdated)
 
 # ====================== НАСТРОЙКИ ======================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "PASTE_YOUR_TOKEN_HERE")
 ADMINS = {6977407005, 5068550043}
-DB_FILE = "anon.bd"
+DB_FILE = os.getenv("DB_FILE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "anon.bd")  # абсолютный путь рядом со скриптом
 TZ = timezone(timedelta(hours=3))          # часовой пояс отображения (МСК)
 POST_MAX = 900                              # макс. символов в посте
 POST_TTL = 12 * 3600                        # жизнь поста
@@ -151,11 +151,23 @@ CREATE TABLE IF NOT EXISTS support(
 CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY, shown TEXT, kind TEXT, uses_left INTEGER, created INTEGER);
 CREATE TABLE IF NOT EXISTS promo_uses(code TEXT, user_id INTEGER, PRIMARY KEY(code, user_id));
 CREATE TABLE IF NOT EXISTS chatlog(dialog_id INTEGER, sender INTEGER, ts INTEGER, ctype TEXT, text TEXT);
+CREATE TABLE IF NOT EXISTS drafts(tg_id INTEGER PRIMARY KEY, ctype TEXT, text TEXT, file_id TEXT, extra TEXT, mid INTEGER);
+CREATE TABLE IF NOT EXISTS fsm(k TEXT PRIMARY KEY, state TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, text TEXT);
 CREATE TABLE IF NOT EXISTS tracked(chat_id INTEGER, msg_id INTEGER, ts INTEGER, kind TEXT, PRIMARY KEY(chat_id, msg_id));
 CREATE TABLE IF NOT EXISTS letters(id INTEGER PRIMARY KEY AUTOINCREMENT, from_id INTEGER, to_id INTEGER, ts INTEGER);
 CREATE TABLE IF NOT EXISTS anons(id INTEGER PRIMARY KEY AUTOINCREMENT, from_id INTEGER, to_id INTEGER, post_id INTEGER, ts INTEGER);
 """)
+
+
+def _ensure_col(table, col, ddl):
+    if col not in [x["name"] for x in db.execute(f"PRAGMA table_info({table})")]:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
+for _t, _c, _d in (("dialogs", "a_cnt", "INTEGER DEFAULT 0"), ("dialogs", "b_cnt", "INTEGER DEFAULT 0"),
+                   ("users", "kb_on", "INTEGER DEFAULT 0")):
+    _ensure_col(_t, _c, _d)
 
 
 def q(sql, *a): return db.execute(sql, a).fetchall()
@@ -286,7 +298,43 @@ class S(StatesGroup):
     adm = State(); reply = State()
 
 
-DRAFTS, ANON_CD, MASS = {}, {}, {}
+ANON_CD, MASS = {}, {}
+
+
+def put_draft(tg, ct, text, fid, mid, extra):
+    ex("INSERT OR REPLACE INTO drafts VALUES(?,?,?,?,?,?)", tg, ct, text, fid, ",".join(map(str, extra)), mid)
+
+
+def pop_draft(tg):
+    x = q1("SELECT * FROM drafts WHERE tg_id=?", tg)
+    if not x:
+        return None
+    ex("DELETE FROM drafts WHERE tg_id=?", tg)
+    return {"ct": x["ctype"], "text": x["text"], "fid": x["file_id"], "mid": x["mid"],
+            "extra": [int(i) for i in x["extra"].split(",") if i]}
+
+
+class SqliteStorage(BaseStorage):
+    """FSM-состояния хранятся в anon.bd и переживают перезапуск бота."""
+    @staticmethod
+    def _k(key: StorageKey): return f"{key.bot_id}:{key.chat_id}:{key.user_id}:{key.thread_id}:{key.destiny}"
+
+    async def set_state(self, key, state=None):
+        st = state.state if isinstance(state, State) else state
+        ex("INSERT INTO fsm(k,state,data) VALUES(?,?,'{}') ON CONFLICT(k) DO UPDATE SET state=excluded.state", self._k(key), st)
+
+    async def get_state(self, key):
+        x = q1("SELECT state FROM fsm WHERE k=?", self._k(key))
+        return x["state"] if x else None
+
+    async def set_data(self, key, data):
+        ex("INSERT INTO fsm(k,state,data) VALUES(?,NULL,?) ON CONFLICT(k) DO UPDATE SET data=excluded.data", self._k(key), json.dumps(data))
+
+    async def get_data(self, key):
+        x = q1("SELECT data FROM fsm WHERE k=?", self._k(key))
+        return json.loads(x["data"]) if x and x["data"] else {}
+
+    async def close(self): pass
 
 
 class Staff(Filter):
@@ -486,15 +534,19 @@ async def cmd_start(m: Message, state: FSMContext):
         except TelegramAPIError:
             pass
     ex("DELETE FROM pending WHERE user_id=?", tg)
-    await del_msg(m.chat.id, m.message_id)
-    # одно меню: старое удаляем, новое — внизу
+    # одно меню: старое удаляем, новое — внизу (команду /start пользователя не трогаем)
     for t in q("SELECT msg_id FROM tracked WHERE chat_id=? AND kind='main'", tg):
         await del_msg(tg, t["msg_id"])
     text, kb = v_main(tg)
     sent = await bot.send_message(tg, text, reply_markup=kb)
     track(tg, sent.message_id, "main")
-    k = await bot.send_message(tg, "⁠", reply_markup=ReplyKeyboardRemove())  # убираем старую лупу-клавиатуру
-    del_later(tg, k.message_id, 1)
+    d = active_dialog(tg)
+    if d:
+        await bot.send_message(tg, P(QUICK_TXT), reply_markup=quick_reply_kb())
+    elif get_user(tg)["kb_on"]:
+        setu(tg, kb_on=0)
+        k = await bot.send_message(tg, P("✅ Быстрые кнопки скрыты."), reply_markup=ReplyKeyboardRemove())
+        del_later(tg, k.message_id, 3)
 
 
 @r.message(Command("cancel"))
@@ -943,14 +995,26 @@ async def do_search(chat, tg):
         await send_post(chat, p, tg)
 
 
-SEARCH_EMOJI = {"🔍", "🔎", "✉️", "✉"}
+QUICK_SET = {"🔍", "🔎", "✉️", "✉", "❌", "⚠️", "⚠"}
 
 
-@r.message(F.text.in_(SEARCH_EMOJI), F.chat.type == "private")
-async def kb_search(m: Message):
-    if active_dialog(m.from_user.id):      # в диалоге эмодзи — обычное сообщение собеседнику
+@r.message(F.text.in_(QUICK_SET), F.chat.type == "private", StateFilter(None))
+async def quick_text(m: Message, state: FSMContext):
+    """Быстрые кнопки под полем ввода: в диалоге ❌ ✉️ ⚠️, вне диалога 🔍 🔎 ✉️ — поиск."""
+    tg = m.from_user.id
+    t = m.text.replace("\ufe0f", "")
+    d = active_dialog(tg)
+    if d:
+        if t == "❌":
+            return await confirm_end(tg, d)
+        if t == "✉":
+            return await open_letter(tg, d, state)
+        if t == "⚠":
+            return await open_report(tg, d)
         return await general(m)
-    await do_search(m.chat.id, m.from_user.id)
+    if t in ("🔍", "🔎", "✉"):
+        return await do_search(m.chat.id, tg)
+    await draft(m)
 
 
 @r.callback_query(F.data == "srch")
@@ -995,7 +1059,7 @@ async def draft(m: Message):
         msg, extra = await send_content(tg, ct, fid, cap, kb)
     except TelegramAPIError:
         return await tmp(tg, "⚠️ Не удалось создать предпросмотр.")
-    DRAFTS[tg] = {"ct": ct, "text": text, "fid": fid, "mid": msg.message_id, "extra": extra}
+    put_draft(tg, ct, text, fid, msg.message_id, extra)
     track(tg, msg.message_id, "menu")
     await del_msg(tg, m.message_id)
 
@@ -1003,7 +1067,7 @@ async def draft(m: Message):
 @r.callback_query(F.data.startswith("pub:"))
 async def pub(cb: CallbackQuery):
     tg = cb.from_user.id
-    d = DRAFTS.pop(tg, None)
+    d = pop_draft(tg)
     chat, mid = cb.message.chat.id, cb.message.message_id
     if not d:
         await del_msg(chat, mid)
@@ -1034,6 +1098,40 @@ def quick_kb(did):
                 B("Жалоба", f"rp:d:{did}", BL, "warn")]])
 
 
+QUICK_TXT = ("💬 <b>Чат начат</b>\n\nПишите сообщения — они придут собеседнику анонимно.\n\n"
+             "Быстрые кнопки внизу: ❌ завершить · ✉️ письмо · ⚠️ жалоба")
+
+
+def quick_reply_kb():
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="❌"), KeyboardButton(text="✉️"), KeyboardButton(text="⚠️")]],
+                               resize_keyboard=True, is_persistent=True)
+
+
+def search_reply_kb():
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="🔍")]], resize_keyboard=True, is_persistent=True)
+
+
+async def confirm_end(tg, d):
+    m = await bot.send_message(tg, P("⚠️ Вы точно хотите ЗАВЕРШИТЬ чат? Восстановить его не получится."),
+                               reply_markup=KB([[B("ДА", f"dq:yes:{d['id']}", G, "ok"), B("НЕТ", f"dq:no:{d['id']}", R, "cross")]]))
+    track(tg, m.message_id, "menu")
+
+
+async def open_report(tg, d):
+    m = await bot.send_message(tg, P("⚠️ Выберите причину жалобы:"), reply_markup=report_kb("d", d["id"]))
+    track(tg, m.message_id, "menu")
+
+
+async def open_letter(tg, d, state):
+    m = await bot.send_message(tg, P("✉️ Вы можете прислать человеку возможность связаться с вами.\n\n"
+                                    "При желании отправьте записку одним сообщением, затем нажмите «Отправить письмо». "
+                                    "Чат при этом завершится."),
+                               reply_markup=KB([[B("Отправить письмо", "lt:send", G, "mail")], [B("Отмена", "lt:x", R, "cross")]]))
+    track(tg, m.message_id, "menu")
+    await state.set_state(S.letter)
+    await state.update_data(did=d["id"], note="", mid=m.message_id)
+
+
 def rate_kb(did, tg):
     old = q1("SELECT value FROM ratings WHERE dialog_id=? AND rater=?", did, tg)
     v = old["value"] if old else 0
@@ -1056,23 +1154,22 @@ def other(d, tg): return d["b"] if d["a"] == tg else d["a"]
 
 async def start_dialog(a, b, post_id=0, a_exist=None):
     did = ex("INSERT INTO dialogs(a,b,post_id,started,last_act) VALUES(?,?,?,?,?)", a, b, post_id, now(), now()).lastrowid
-    txt = P("💬 <b>Чат начат</b>\n\nПишите сообщения — они придут собеседнику анонимно. Быстрые кнопки видны только вам.")
+    txt = P(QUICK_TXT)
     try:
-        mb = await bot.send_message(b, txt, reply_markup=quick_kb(did))
+        mb = await bot.send_message(b, txt, reply_markup=quick_reply_kb())
     except (TelegramForbiddenError, TelegramBadRequest):
         ex("DELETE FROM dialogs WHERE id=?", did)
         ex("UPDATE users SET blocked=1 WHERE tg_id=?", b)
         return None
     ex("UPDATE dialogs SET b_msg=?, b_ded=1 WHERE id=?", mb.message_id, did)
-    track(b, mb.message_id, "panel")
-    if a_exist:
-        await set_kb(a_exist[0], a_exist[1], quick_kb(did))
-        ex("UPDATE dialogs SET a_msg=?, a_ded=0 WHERE id=?", a_exist[1], did)
-        track(a, a_exist[1], "panel")
-    else:
-        ma = await bot.send_message(a, txt, reply_markup=quick_kb(did))
+    try:
+        ma = await bot.send_message(a, txt, reply_markup=quick_reply_kb())
         ex("UPDATE dialogs SET a_msg=?, a_ded=1 WHERE id=?", ma.message_id, did)
-        track(a, ma.message_id, "panel")
+    except TelegramAPIError:
+        pass
+    ex("UPDATE users SET kb_on=1 WHERE tg_id IN (?,?)", a, b)
+    if a_exist:                                   # у поста/сообщения пропадают кнопки
+        await set_kb(a_exist[0], a_exist[1], None)
     incu(a, "dialogs_cnt"); incu(b, "dialogs_cnt")
     return did
 
@@ -1083,22 +1180,20 @@ async def end_dialog(did, by):
         return
     ex("UPDATE dialogs SET ended=1, ended_at=?, ended_by=? WHERE id=?", now(), by, did)
     ex("DELETE FROM chatlog WHERE dialog_id=?", did)   # лог диалога удаляется сразу после завершения
-    for tg, mid, ded in ((d["a"], d["a_msg"], d["a_ded"]), (d["b"], d["b_msg"], d["b_ded"])):
+    for tg, mid, col in ((d["a"], d["a_msg"], "a_msg"), (d["b"], d["b_msg"], "b_msg")):
         notice = "✅ Чат завершён." if tg == by else ("⚠️ Собеседник завершил чат." if by else "⏱ Чат завершён автоматически.")
         full = P(notice + "\n\nОцените собеседника. Выбор можно изменить в течение 5 минут, затем кнопки станут неактивными, "
                           "и то, что вы поставили, зачтётся.")
         kb = rate_kb(did, tg)
-        if mid and ded:
-            await safe_edit(tg, mid, full, kb)
-        else:
-            if mid:
-                await set_kb(tg, mid, kb)
-            try:
-                await bot.send_message(tg, full)
-            except TelegramAPIError:
-                pass
-        if mid:
+        try:
+            if not (mid and await safe_edit(tg, mid, full, kb)):
+                mid = (await bot.send_message(tg, full, reply_markup=kb)).message_id
+                ex(f"UPDATE dialogs SET {col}=? WHERE id=?", mid, did)
             track(tg, mid, "menu")
+            await bot.send_message(tg, P("🔍 Чтобы найти новый пост, нажмите кнопку внизу."), reply_markup=search_reply_kb())
+            ex("UPDATE users SET kb_on=1 WHERE tg_id=?", tg)
+        except TelegramAPIError:
+            pass
 
 
 @r.callback_query(F.data.startswith("pc:"))
@@ -1133,32 +1228,17 @@ def in_dlg(cb_data_did, tg):
 
 
 @r.callback_query(F.data.startswith("dq:"))
-async def dq(cb: CallbackQuery, state: FSMContext):
+async def dq(cb: CallbackQuery):
     _, act, did = cb.data.split(":")
     tg = cb.from_user.id
     d = in_dlg(did, tg)
     chat, mid = cb.message.chat.id, cb.message.message_id
+    await del_msg(chat, mid)
     if not d or d["ended"]:
-        await set_kb(chat, mid, dlg_kb(d, tg) if d else None)
         return await cb.answer("Чат уже завершён", show_alert=True)
-    if act == "end":
-        await set_kb(chat, mid, KB([[B("ДА", f"dq:yes:{did}", G, "ok"), B("НЕТ", f"dq:no:{did}", R, "cross")]]))
-        return await cb.answer("⚠️ Вы точно хотите ЗАВЕРШИТЬ чат? Восстановить его не получится.", show_alert=True)
-    if act == "no":
-        await set_kb(chat, mid, quick_kb(d["id"]))
-        return await cb.answer()
     if act == "yes":
         await end_dialog(d["id"], tg)
-        return await cb.answer()
-    if act == "letter":
-        m = await bot.send_message(chat, P("✉️ Вы можете прислать человеку возможность связаться с вами.\n\n"
-                                          "При желании отправьте записку одним сообщением, затем нажмите «Отправить письмо». "
-                                          "Чат при этом завершится."),
-                                   reply_markup=KB([[B("Отправить письмо", "lt:send", G, "mail")], [B("Отмена", "lt:x", R, "cross")]]))
-        track(chat, m.message_id, "menu")
-        await state.set_state(S.letter)
-        await state.update_data(did=d["id"], note="", mid=m.message_id)
-        await cb.answer()
+    await cb.answer()
 
 
 @r.message(StateFilter(S.letter))
@@ -1266,7 +1346,11 @@ async def rp(cb: CallbackQuery):
 @r.callback_query(F.data.startswith("rx:"))
 async def rx(cb: CallbackQuery):
     _, kind, ref = cb.data.split(":")
-    await set_kb(cb.message.chat.id, cb.message.message_id, restore_kb(kind, ref, cb.from_user.id))
+    dd = q1("SELECT * FROM dialogs WHERE id=?", int(ref)) if kind == "d" else None
+    if dd and not dd["ended"]:
+        await del_msg(cb.message.chat.id, cb.message.message_id)
+    else:
+        await set_kb(cb.message.chat.id, cb.message.message_id, restore_kb(kind, ref, cb.from_user.id))
     await cb.answer()
 
 
@@ -1292,7 +1376,11 @@ async def rc(cb: CallbackQuery):
         if not a:
             return await cb.answer("Недоступно", show_alert=True)
         target = a["from_id"]
-    await set_kb(chat, mid, restore_kb(kind, ref, tg))
+    dd = q1("SELECT * FROM dialogs WHERE id=?", int(ref)) if kind == "d" else None
+    if dd and not dd["ended"]:
+        await del_msg(chat, mid)
+    else:
+        await set_kb(chat, mid, restore_kb(kind, ref, tg))
     if q1("SELECT 1 FROM reports WHERE reporter=? AND target=? AND status='open'", tg, target):
         return await cb.answer("Вы уже отправили жалобу на этого пользователя", show_alert=True)
     rid = ex("INSERT INTO reports(reporter,target,reason,kind,post_id,created) VALUES(?,?,?,?,?,?)",
@@ -1819,7 +1907,8 @@ async def on_error(ev):
 
 async def main():
     logging.basicConfig(level=logging.INFO)
-    dp = Dispatcher(storage=MemoryStorage())
+    log.info('База данных: %s', DB_FILE)
+    dp = Dispatcher(storage=SqliteStorage())
     r.message.outer_middleware(Gate())
     r.callback_query.outer_middleware(Gate())
     dp.include_router(r)
