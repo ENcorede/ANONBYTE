@@ -462,6 +462,28 @@ async def show(cb, text, kb):
     track(chat, mid, "main" if old and old["kind"] == "main" else "menu")
 
 
+def plain_kb(kb):
+    """Клавиатура без стилей и премиум-иконок (запасной вариант, если Telegram отклонил оформление)."""
+    if not isinstance(kb, InlineKeyboardMarkup):
+        return kb
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=b.text, callback_data=b.callback_data) for b in row if b.callback_data]
+        for row in kb.inline_keyboard])
+
+
+async def send_menu(chat, text, kb=None):
+    """Отправка меню с запасными вариантами: без оформления кнопок, затем без премиум-эмодзи в тексте."""
+    try:
+        return await bot.send_message(chat, text, reply_markup=kb)
+    except TelegramBadRequest as e:
+        log.warning("Меню отклонено Telegram (%s) — повтор без оформления кнопок", e)
+    try:
+        return await bot.send_message(chat, text, reply_markup=plain_kb(kb))
+    except TelegramBadRequest as e:
+        log.warning("Меню отклонено повторно (%s) — повтор без премиум-эмодзи", e)
+    return await bot.send_message(chat, re.sub(r"</?tg-emoji[^>]*>", "", text), reply_markup=plain_kb(kb))
+
+
 async def notify(tg, text, kb=None):
     try:
         await bot.send_message(tg, text, reply_markup=kb)
@@ -541,7 +563,7 @@ async def cap_click(cb: CallbackQuery, state: FSMContext):
         await credit_referral(tg)   # реферал засчитывается только после капчи
         # приветственное меню
         text, kb = v_main(tg)
-        sent = await bot.send_message(tg, text, reply_markup=kb)
+        sent = await send_menu(tg, text, kb)
         track(tg, sent.message_id, "main")
         d = active_dialog(tg)
         if d:
@@ -686,14 +708,26 @@ async def send_main(tg):
     for t in q("SELECT msg_id FROM tracked WHERE chat_id=? AND kind='main'", tg):
         await del_msg(tg, t["msg_id"])
     text, kb = v_main(tg)
-    sent = await bot.send_message(tg, text, reply_markup=kb)
+    sent = await send_menu(tg, text, kb)
     track(tg, sent.message_id, "main")
 
 
 @r.message(CommandStart())
-async def cmd_start(m: Message, state: FSMContext, command: CommandObject):
+async def cmd_start(m: Message, state: FSMContext):
+    try:
+        await _start(m, state)
+    except Exception:
+        log.exception("/start: ошибка")
+        try:
+            await bot.send_message(m.from_user.id, "⚠️ Не удалось открыть меню. Отправьте /start ещё раз через минуту.")
+        except TelegramAPIError:
+            pass
+
+
+async def _start(m: Message, state: FSMContext):
     await state.clear()
     tg = m.from_user.id
+    start_arg = ((m.text or "").split(maxsplit=1) + [""])[1].strip()   # параметр после /start (реф-ссылка)
     ex("UPDATE users SET blocked=0 WHERE tg_id=?", tg)
     for p in q("SELECT * FROM pending WHERE user_id=?", tg):
         try:
@@ -703,14 +737,17 @@ async def cmd_start(m: Message, state: FSMContext, command: CommandObject):
     ex("DELETE FROM pending WHERE user_id=?", tg)
 
     u = get_user(tg) or make_user(tg, m.from_user.username)
-    register_ref(u, (command.args or "").strip())
+    try:
+        register_ref(u, start_arg)
+    except Exception:
+        log.exception("register_ref")
     if needs_captcha(u):
         return await send_captcha(tg)
 
     for t in q("SELECT msg_id FROM tracked WHERE chat_id=? AND kind='main'", tg):
         await del_msg(tg, t["msg_id"])
     text, kb = v_main(tg)
-    sent = await bot.send_message(tg, text, reply_markup=kb)
+    sent = await send_menu(tg, text, kb)
     track(tg, sent.message_id, "main")
     d = active_dialog(tg)
     if d:
@@ -2338,39 +2375,4 @@ async def mcm(ev: ChatMemberUpdated):
         d = active_dialog(tg)
         if d:
             await end_dialog(d["id"], 0)
-    elif ev.new_chat_member.status == ChatMemberStatus.MEMBER:
-        ex("UPDATE users SET blocked=0 WHERE tg_id=?", tg)
-
-
-# ====================== ОБЩИЙ ОБРАБОТЧИК: чат / пост ======================
-RELAY_BLOCK = {"document", "poll", "location", "venue", "contact", "dice", "game", "invoice"}
-MEDIA_TYPES = {"photo", "video", "animation", "sticker", "video_note", "voice", "audio"}
-MEDIA_MIN_MSGS = 3
-
-
-@r.message(F.chat.type == "private")
-async def general(m: Message):
-    if m.text and m.text.startswith("/"):
-        return
-    tg = m.from_user.id
-    d = active_dialog(tg)
-    ctype = m.content_type.value if hasattr(m.content_type, "value") else m.content_type
-    if not d:
-        return await draft(m)
-    u = get_user(tg)
-    if mt := mute_text(u):
-        return await tmp(tg, mt)
-    if ctype in RELAY_BLOCK:
-        return await tmp(tg, "⚠️ Такой тип сообщений в чате отправлять нельзя.", 3)
-    if ctype in MEDIA_TYPES and (d["a_cnt"] < MEDIA_MIN_MSGS or d["b_cnt"] < MEDIA_MIN_MSGS):
-        return await tmp(tg, "⚠️ Медиа, стикеры и гифки можно отправлять, когда каждый из собеседников написал минимум по 3 сообщения.", 5)
-    to = other(d, tg)
-    try:
-        await m.copy_to(to)
-    except (TelegramForbiddenError, TelegramBadRequest):
-        ex("UPDATE users SET blocked=1 WHERE tg_id=?", to)
-        await end_dialog(d["id"], 0)
-        return
-    col = "a_cnt" if tg == d["a"] else "b_cnt"
-    ex(f"UPDATE dialogs SET last_act=?, had_msg=1, {col}={col}+1 WHERE id=?", now(), d["id"])
-    e
+    elif ev.new_chat_member.status == ChatMemberSta
